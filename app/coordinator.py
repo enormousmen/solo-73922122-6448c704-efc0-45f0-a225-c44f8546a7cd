@@ -65,6 +65,12 @@ class Run:
     num_workers: int
     learning_rate: float = LEARNING_RATE
     weights: np.ndarray = field(default_factory=initial_weights)
+    # Per-run weight version.  Version 1 is the initial weights used for
+    # batch 0; it advances by exactly one whenever a batch commits and the
+    # next batch is prepared (i.e. whenever the weights a dispatch must use
+    # change).  Re-dispatch inside the same batch (resize / lease replacement)
+    # only bumps shard.attempt and never changes this version.
+    weight_version: int = 1
     batch_index: int = 0
     committed_samples: int = 0
     shards: List[Shard] = field(default_factory=list)
@@ -73,6 +79,10 @@ class Run:
     stale_reports: int = 0
     duplicate_reports: int = 0
     held_reports: int = 0
+    compact_assigns: int = 0
+    weight_cache_hits: int = 0
+    weight_cache_misses: int = 0
+    weight_payloads: int = 0
     finished: bool = False
     verification: Optional[dict] = None
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -136,6 +146,7 @@ class Run:
             "num_workers": self.num_workers,
             "active_workers": self.active_workers(),
             "finished": self.finished,
+            "weight_version": self.weight_version,
             "weights": [float(v) for v in self.weights],
             "committed_samples": self.committed_samples,
             "total_samples": dataset.N_SAMPLES,
@@ -157,6 +168,10 @@ class Run:
                 "stale_reports": self.stale_reports,
                 "duplicate_reports": self.duplicate_reports,
                 "held_reports": self.held_reports,
+                "compact_assigns": self.compact_assigns,
+                "weight_cache_hits": self.weight_cache_hits,
+                "weight_cache_misses": self.weight_cache_misses,
+                "weight_payloads": self.weight_payloads,
             },
             "verification": self.verification,
         }
@@ -200,6 +215,9 @@ def _maybe_commit(run: Run) -> Optional[dict]:
     )
 
     if run.batch_index + 1 < len(dataset.BATCH_BOUNDARIES):
+        # The committed weights are the weights the next batch's dispatches
+        # must compute with: that is the only moment the weight version moves.
+        run.weight_version += 1
         run.prepare_batch(run.batch_index + 1)
     else:
         run.finished = True
@@ -335,3 +353,97 @@ def resize_workers(run: Run, count: int) -> dict:
             "weights": [float(v) for v in run.weights],
             "committed_samples": run.committed_samples,
         }
+
+
+def build_assign_response(
+    run: Run,
+    worker_id: str,
+    compact: bool,
+    cached_weight_version: Optional[int],
+) -> dict:
+    """Build the ``POST /runs/{id}/assign`` body for one worker.
+
+    Legacy mode (``compact=False``) keeps the original wire format exactly:
+    every assignment carries its own copy of the current weights.
+
+    Compact mode names the run's current ``weight_version`` once per response.
+    When the client reports the version it already holds and it matches, the
+    weights are omitted.  On a cache miss the current weights are attached
+    exactly once at the top level -- and only when this worker actually has
+    leases to compute -- so a batch of re-dispatches no longer repeats the same
+    five floats per assignment.
+
+    The version is scoped to one run and changes only when a batch commits and
+    the next batch opens; re-dispatch inside a batch (resize, lease replacement)
+    bumps shard ``attempt`` only.  The caller must hold ``run.lock``.
+    """
+    if run.finished:
+        if compact:
+            run.compact_assigns += 1
+            hit = cached_weight_version == run.weight_version
+            if hit:
+                run.weight_cache_hits += 1
+            else:
+                run.weight_cache_misses += 1
+            return {
+                "finished": True,
+                "compact": True,
+                "batch_id": run.batch_index,
+                "weight_version": run.weight_version,
+                "cached_weight_version": cached_weight_version,
+                "cache_hit": hit,
+                "weights_sent": False,
+                "assignments": [],
+            }
+        return {"finished": True, "assignment": None}
+
+    current_version = run.weight_version
+    leases = [
+        {
+            "batch_id": run.batch_index,
+            "shard_id": s.shard_id,
+            "worker_id": s.worker_id,
+            "attempt": s.attempt,
+            "sample_indices": s.sample_indices,
+        }
+        for s in run.shards
+        if s.status == "assigned" and s.worker_id == worker_id
+    ]
+
+    if not compact:
+        # Original format: weights inline in every assignment.
+        return {
+            "finished": False,
+            "batch_id": run.batch_index,
+            "assignments": [
+                {**lease, "weights": [float(v) for v in run.weights]}
+                for lease in leases
+            ],
+        }
+
+    run.compact_assigns += 1
+    hit = cached_weight_version is not None and (
+        cached_weight_version == current_version
+    )
+    if hit:
+        run.weight_cache_hits += 1
+    else:
+        run.weight_cache_misses += 1
+
+    body: dict = {
+        "finished": False,
+        "compact": True,
+        "batch_id": run.batch_index,
+        "weight_version": current_version,
+        "cached_weight_version": cached_weight_version,
+        "cache_hit": hit,
+        "weights_sent": False,
+        "assignments": leases,
+    }
+    if not hit and leases:
+        # Cache miss with actual work: the whole response carries one shared
+        # weights copy, at the top level, never duplicated per assignment.
+        body["weights"] = [float(v) for v in run.weights]
+        body["weights_sent"] = True
+        run.weight_payloads += 1
+    return body

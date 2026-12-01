@@ -34,6 +34,19 @@ weights and per-step sample progress match a single-worker reference run.
   worker with the same shards. `GET /runs/{id}/verify` compares every
   committed step's sample set and progress plus per-step/final weights
   (tolerance `1e-9`).
+- **Compact weight-version dispatch** – every `POST /runs/{id}/assign` can
+  opt into a compact envelope (`"compact": true`, and/or a
+  `"cached_weight_version"` from the client, or `?compact=true`). The response
+  names a per-run `weight_version` and never repeats weights per assignment:
+  a matching cached version omits weights entirely; a miss with leases attaches
+  the current weights **once** at the top level. The version starts at `1`
+  (the initial weights for batch 0) and advances only when a batch commits
+  and the next batch opens. A same-batch re-dispatch (resize / lease
+  replacement) bumps the shard `attempt` only, so it stays a cache hit.
+  Requests that do not opt in keep the original response format byte-for-byte
+  (weights inline in every assignment). The drill client keeps only the most
+  recent weight version in a single-slot cache and re-requests a
+  weight-bearing dispatch if a response names a version it does not hold.
 
 See the module docstrings in `app/coordinator.py` and `app/main.py` for details.
 
@@ -41,13 +54,29 @@ See the module docstrings in `app/coordinator.py` and `app/main.py` for details.
 
 ```bash
 docker compose up --build
-# service `coordinator` listens on http://localhost:8000
-# service `drill` runs the end-to-end scenario and exits 0 if verification passes
+# service `coordinator`   listens on http://localhost:8000
+# service `drill`        runs the end-to-end hold/resize/stale scenario and exits 0 if verification passes
+# service `compact-check` runs the compact cache-hit + two-job interleaving self-check and exits 0 on success
 ```
 
 `drill` waits for the coordinator healthcheck, then drives: hold a slice, resize
 3→1 workers, replay two late stale reports, release the slice, resize back to 3,
-finish, and verify.
+drive batches 1–5 over the compact weight-cache protocol, finish, and verify.
+
+`compact-check` creates a 2-worker run and checks, over real HTTP with two
+threads: a cold compact miss delivers one top-level weights copy with no
+per-assignment weights; a warm assign with the cached version is a hit and
+omits weights; six rounds of two jobs issuing assigns/reports concurrently all
+succeed (18/18 shards accepted once, 0 stale), and the reference verification
+passes with `max_abs_weight_diff=0.0`.
+
+Run the two one-shot checks on demand against an already-started coordinator:
+
+```bash
+docker compose up --build -d coordinator
+docker compose run --rm drill
+docker compose run --rm compact-check
+```
 
 ## Run locally (no Docker)
 
@@ -55,7 +84,9 @@ finish, and verify.
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt pytest
 uvicorn app.main:app --port 8000
-python -m app.drill_client --base-url http://127.0.0.1:8000
+python -m app.drill_client --base-url http://127.0.0.1:8000          # full drill scenario
+python -m app.drill_client --base-url http://127.0.0.1:8000 --selfcheck  # cache + interleaving only
+python -m app.drill_client --base-url http://127.0.0.1:8000 --all      # both
 pytest -q
 ```
 
@@ -67,9 +98,33 @@ curl -s -X POST localhost:8000/runs \
   -H 'content-type: application/json' \
   -d '{"num_workers": 3, "learning_rate": 0.5}'
 
-# 2. a simulated worker asks for its leases (returns shard id + attempt + weights)
+# 2. a simulated worker asks for its leases (legacy format: shard id + attempt + weights inline)
 curl -s -X POST localhost:8000/runs/<run_id>/assign \
   -H 'content-type: application/json' -d '{"worker_id": "worker-1"}'
+
+# 2b. compact cold assign (client holds no cached version): the response marks
+#     weight_version and carries the current weights exactly once at top level;
+#     each assignment omits weights.
+curl -s -X POST localhost:8000/runs/<run_id>/assign \
+  -H 'content-type: application/json' \
+  -d '{"worker_id": "worker-0", "compact": true}'
+# -> {"compact": true, "weight_version": 1, "cache_hit": false,
+#     "weights_sent": true, "weights": [0,0,0,0,0],
+#     "assignments": [{"shard_id": "b0-s0", "attempt": 1, ...}]}
+
+# 2c. compact warm assign: report the cached version; a match omits weights.
+curl -s -X POST localhost:8000/runs/<run_id>/assign \
+  -H 'content-type: application/json' \
+  -d '{"worker_id": "worker-0", "compact": true, "cached_weight_version": 1}'
+# -> {"weight_version": 1, "cache_hit": true, "weights_sent": false,
+#     (no "weights" key), "assignments": [...same leases...]}
+
+# 2d. same-batch resize bumps attempt but NOT weight_version: the cached v1
+#     still hits; after the batch commits the next assign reports v2 and the
+#     server sends the new weights once (cache miss).  `?compact=true` and the
+#     alias "cached_version" are accepted as well.
+curl -s -X POST 'localhost:8000/runs/<run_id>/assign?compact=true' \
+  -H 'content-type: application/json' -d '{"worker_id": "worker-0"}'
 
 # 3. worker reports its slice gradient back (count-weighted, mean BCE gradient)
 curl -s -X POST localhost:8000/runs/<run_id>/report \
@@ -98,18 +153,48 @@ curl -s localhost:8000/runs/<run_id>/verify
 ```
 
 Other endpoints: `GET /health`, `GET /dataset`, `GET /reference?learning_rate=0.5`,
-`POST /runs/{id}/step` (one worker round-trip).
+`POST /runs/{id}/step` (one worker round-trip; returns the updated run state,
+including `verification` once finished). `GET /runs/{id}` now also exposes the
+per-run `weight_version` and cache counters
+(`compact_assigns`, `weight_cache_hits`, `weight_cache_misses`,
+`weight_payloads`).
 
 ## Verified behaviour
 
-- `pytest -q` → 28 passed, including reference equality for 1/2/3 initial
-  workers, resize-down (no wait), resize-up, hold/release, duplicate and wrong
-  gradient rejection, concurrent reports committing once, 10 seeded random
+- `pytest -q` → **45 passed** (the original 28 plus 17 new
+  `tests/test_weight_cache.py` checks), including reference equality for 1/2/3
+  initial workers, resize-down (no wait), resize-up, hold/release, duplicate and
+  wrong gradient rejection, concurrent reports committing once, 10 seeded random
   interleavings of resize/hold/stale-replay, and combined hold+resize+late
-  scenarios.
-- Live drill against uvicorn: 3 workers → hold `b0-s1` → 1 worker with two
-  stale 409s → release → finish (`committed_samples=30`,
-  `max_abs_weight_diff=0.0` for default LR; tolerance `1e-9`).
+  scenarios. The new tests cover: legacy assign response key-for-key unchanged;
+  compact cold miss with exactly one top-level weight vector and no inline
+  weights; warm hit omitting `weights`; mismatch/`cached_version`/`?compact=`
+  activation; 422 for `cached_weight_version=0`; version stability across a
+  same-batch resize while `attempt` bumps; version advance + one re-delivery
+  after a batch commit; per-run version isolation; the client's
+  missing-local-weights re-fetch; a `/step` state/verification regression; and
+  live (real uvicorn + threads) runs of both `drill` and
+  `interleave_check`, plus a 3-thread concurrent assign/report smoke test.
+- Live drill against uvicorn (final code, port 8010): 3 workers → initial
+  compact dispatch **1 cold miss + 2 hits with one weights copy** → hold
+  `b0-s1` → report worker-0 slice → resize 3→1 with two stale 409s
+  (`stale_report`) → post-resize assign is `weight_version=1` cache hit with
+  `weights_sent=false` and attempts `2` → report held slice + remaining slice
+  → release commits batch 0 and version moves to 2 → compact tail over
+  batches 1–5: end-to-end counters `compact_assigns=19, cache_hits=13,
+  cache_misses=6, weight_payloads=6`; finish `committed_samples=30`,
+  `stale_reports=2`, `max_abs_weight_diff=0.000e+00` (tolerance `1e-9`),
+  CLI exit 0.
+- Live `--selfcheck` against uvicorn: cold miss asserts one 5-float top-level
+  weights copy and zero per-assignment weights; warm hit asserts the
+  `weights` key is absent; two worker jobs drive 6 rounds through a
+  `Barrier(2)`-synchronized concurrent assign/report each round —
+  **6/6 rounds had overlapping assign in-flight intervals**,
+  `accepted_reports=18`, `stale_reports=0`, both job caches end at
+  `downloads=6, hits=6` (one miss+download per new batch, one warm hit per
+  round), and `verify ok=True max_abs_weight_diff=0.000e+00`; CLI exit 0.
+- `docker-compose.yml` parses as YAML with services `coordinator`, `drill`,
+  `compact-check`; `pyflakes app tests` is clean and `compileall` passes.
 
 ## Known gaps / notes
 
@@ -122,8 +207,20 @@ Other endpoints: `GET /health`, `GET /dataset`, `GET /reference?learning_rate=0.
 - Run state is in memory: a coordinator restart drops runs; no persistence,
   no authentication, no rate limiting (local drill only).
 - `num_workers` is capped at 3 (`MAX_WORKERS`); the API returns 422 beyond it.
-- Docker/Compose files are included but this sandbox has no Docker daemon,
-  so the image build itself was not executed here. The Compose YAML parses,
-  and the same app + drill client were exercised under uvicorn locally.
+- Docker/Compose files are included and the Compose YAML parses with all three
+  services, but this sandbox has no Docker CLI or daemon (only a Node-base
+  `docker-entrypoint.sh`), so `docker compose up` was not executed here. The
+  image build is the unchanged `python:3.11-slim` + `pip install -r
+  requirements.txt` + `COPY app` path, and the exact container commands
+  (`uvicorn app.main:app ...`, `python -m app.drill_client --base-url
+  http://coordinator:8000 [--selfcheck]`) were exercised against a locally
+  started uvicorn with the same dependency set; all 45 tests pass.
+- While adding the compact protocol, a pre-existing bug in `POST /runs/{id}/step`
+  was fixed: it ran the round-trip but returned `null` (the helper returns
+  `None` and the endpoint returned it; the finishing step would also have
+  raised while attaching verification). It now returns `run.public_state()`
+  with `verification` when finished, covered by
+  `test_step_endpoint_returns_state_and_verifies`.
 - Verification uses strict `1e-9` on weights; the theoretical float difference
-  from summation order is far below that.
+  from summation order is far below that (the measured diff is exactly `0.0`
+  for this deterministic order).

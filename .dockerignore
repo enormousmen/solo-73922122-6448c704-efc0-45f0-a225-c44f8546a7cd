@@ -1,0 +1,19 @@
+# Local virtualenvs and caches must never enter the build context.
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# VCS / editor / OS noise.
+.git/
+.gitignore
+.dockerignore
+*.swp
+.DS_Store
+
+# The image only needs requirements.txt and app/ (the drill client lives in
+# app/drill_client.py); tests and docs are for the host / CI.
+tests/
+README.md

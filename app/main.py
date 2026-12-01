@@ -8,12 +8,13 @@ import uuid
 from typing import Annotated, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from . import dataset, reference
 from .coordinator import (
     MAX_WORKERS,
     Run,
+    build_assign_response,
     resize_workers,
     set_hold,
     submit_report,
@@ -56,6 +57,24 @@ class HoldRequest(BaseModel):
 class AssignRequest(BaseModel):
     worker_id: str
     batch_id: Optional[int] = None
+    # Opt into the compact weight-version envelope.  Compact mode is also
+    # selected automatically when a cached_weight_version is supplied, and via
+    # the ?compact=true query parameter.  Absent everywhere -> the original
+    # response with weights inline in every assignment.
+    compact: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("compact", "compact_response"),
+    )
+    # Weight version the caller already holds (per run).  When it matches the
+    # run's current weight_version the response omits weights; a mismatch is a
+    # cache miss and the response carries the weights once at the top level.
+    cached_weight_version: Optional[int] = Field(
+        default=None,
+        ge=1,
+        validation_alias=AliasChoices(
+            "cached_weight_version", "cached_version", "weight_version_cached"
+        ),
+    )
 
 
 class ReportRequest(BaseModel):
@@ -181,37 +200,40 @@ def get_run(run_id: str):
 
 
 @app.post("/runs/{run_id}/assign")
-def assign(run_id: str, req: AssignRequest):
+def assign(run_id: str, req: AssignRequest, compact: bool = False):
     """Return the lease (shard, worker, attempt, sample indices) for a worker.
 
     Leases are created by the coordinator when a batch is prepared or resized;
     this endpoint simply hands them back so simulated workers know what to
     compute.  Submitting a lease with a stale attempt is rejected by /report.
+
+    Weight delivery has two formats:
+
+    * Legacy (default): every assignment includes the current ``weights``.
+    * Compact (``compact=true`` and/or ``cached_weight_version`` set, or
+      ``?compact=true``): the response carries one per-run ``weight_version``
+      and no per-assignment weights.  If the client's cached version matches,
+      ``weights`` is omitted; on a miss with leases the weights are attached
+      once at the top level.  The version only changes between batches, so
+      same-batch re-dispatch (which bumps ``attempt``) stays a cache hit.
     """
     run = _get_run(run_id)
+    compact_mode = (
+        compact
+        or req.compact
+        or req.cached_weight_version is not None
+    )
     with run.lock:
-        if run.finished:
-            return {"finished": True, "assignment": None}
-        wanted = run.batch_index if req.batch_id is None else req.batch_id
-        if wanted != run.batch_index:
-            raise HTTPException(status_code=409, detail="stale batch")
-        leases = []
-        for shard in run.shards:
-            if shard.status != "assigned":
-                continue
-            if shard.worker_id != req.worker_id:
-                continue
-            leases.append(
-                {
-                    "batch_id": run.batch_index,
-                    "shard_id": shard.shard_id,
-                    "worker_id": shard.worker_id,
-                    "attempt": shard.attempt,
-                    "sample_indices": shard.sample_indices,
-                    "weights": [float(v) for v in run.weights],
-                }
-            )
-        return {"finished": False, "batch_id": run.batch_index, "assignments": leases}
+        if not run.finished:
+            wanted = run.batch_index if req.batch_id is None else req.batch_id
+            if wanted != run.batch_index:
+                raise HTTPException(status_code=409, detail="stale batch")
+        return build_assign_response(
+            run,
+            req.worker_id,
+            compact_mode,
+            req.cached_weight_version,
+        )
 
 
 @app.post("/runs/{run_id}/report")
@@ -259,12 +281,15 @@ def step(run_id: str):
     Convenience for the drill / example scripts: all currently leased slices
     are computed and reported.  Slices held back are not reported; a stale
     lease produces a 409 that is silently dropped, exactly like a late reply.
+    Returns the full run state (with ``verification`` once the run finishes).
     """
     run = _get_run(run_id)
     with run.lock:
-        state = _roundtrip(run)
+        _roundtrip(run)
         if run.finished:
             run.verification = reference.verify(run)
+        state = run.public_state()
+        if run.finished:
             state["verification"] = run.verification
     return state
 

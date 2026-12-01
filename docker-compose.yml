@@ -23,3 +23,15 @@ services:
       COORDINATOR_URL: http://coordinator:8000
     command: ["python", "-m", "app.drill_client", "--base-url", "http://coordinator:8000"]
     restart: "no"
+
+  compact-check:
+    build: .
+    depends_on:
+      coordinator:
+        condition: service_healthy
+    environment:
+      COORDINATOR_URL: http://coordinator:8000
+    # Compact weight-version cache hit/miss protocol plus two-worker interleaved
+    # leasing/reporting; exits 0 only if every assertion and verify passes.
+    command: ["python", "-m", "app.drill_client", "--base-url", "http://coordinator:8000", "--selfcheck"]
+    restart: "no"
